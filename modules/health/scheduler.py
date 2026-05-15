@@ -9,6 +9,7 @@ you can build.
 import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
 from commons.date import now_utc, to_iso
 
 logger = logging.getLogger(__name__)

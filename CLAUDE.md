@@ -10,7 +10,7 @@ canonical reference at [modules/_template/](modules/_template/). **No
 business modules exist yet** — `auth`, `user`, etc. all need to be created
 from the template when needed. The four central registries
 ([databases/registry.py](databases/registry.py), [databases/seeds.py](databases/seeds.py),
-[api/v1/router.py](api/v1/router.py), [schedulers/registry.py](schedulers/registry.py))
+[api/v1/router.py](api/v1/router.py), [schedulers/apscheduler_registry.py](schedulers/apscheduler_registry.py))
 are deliberately empty with comments showing exactly where to add new
 imports/calls.
 
@@ -71,9 +71,9 @@ Reference template: [modules/_template/](modules/_template/) — copy this folde
    - [databases/registry.py](databases/registry.py) — `from modules.<name> import models as _<name>_models  # noqa: F401`
    - [api/v1/router.py](api/v1/router.py) — import + `api_router.include_router(...)` (use [api/router.py](api/router.py) instead if the module is a root-mounted, non-versioned probe like health)
    - [databases/seeds.py](databases/seeds.py) — call `<name>_seeds.seed(session)` in dependency order (only if module has `seeds.py`)
-   - [schedulers/registry.py](schedulers/registry.py) — `<name>_jobs.register_jobs(scheduler)` (only if module has `jobs.py`)
+   - [schedulers/apscheduler_registry.py](schedulers/apscheduler_registry.py) — `<name>_scheduler.register_jobs(scheduler)` (only if module has `scheduler.py`)
 4. Generate the migration: `scripts/migrate.sh sync "add <entities> table"`.
-5. Delete optional files you don't need (`config.py`, `jobs.py`, `seeds.py`).
+5. Delete optional files you don't need (`config.py`, `scheduler.py`, `seeds.py`).
 
 Forgetting step 3 is the #1 source of "my code looks right but nothing works" — Alembic won't see the table, the router won't be mounted, seeds/jobs won't run.
 
@@ -125,7 +125,7 @@ Three shapes total, defined in [commons/responses.py](commons/responses.py):
 - **Async only.** Engine is asyncpg, sessions are `AsyncSession`, all repo/service methods are `async def`.
 - Engine is initialized lazily in [commons/lifespan.py](commons/lifespan.py) via [`init_db_session()`](databases/session.py) so dev_tunnel mode can substitute the SSH-tunnel-allocated local port. The lifespan is imported and attached to the FastAPI app in [main.py](main.py).
 - Request-scoped session: routes use `db: AsyncSession = Depends(get_request_db)`. The dependency commits on success, rolls back on exception.
-- Background jobs **cannot** use `get_request_db` — open their own session via `async with open_background_db_session() as session:` from [databases/session.py](databases/session.py) (see [modules/_template/jobs.py](modules/_template/jobs.py)). `open_background_db_session` is the non-request sibling of `get_request_db`: same commit-on-success / rollback-on-exception semantics, with the `init_db_session()` guard centralised so callers don't repeat it. Don't reach for `AsyncSessionLocal` directly in module code.
+- Background jobs **cannot** use `get_request_db` — open their own session via `async with open_background_db_session() as session:` from [databases/session.py](databases/session.py) (see [modules/_template/scheduler.py](modules/_template/scheduler.py)). `open_background_db_session` is the non-request sibling of `get_request_db`: same commit-on-success / rollback-on-exception semantics, with the `init_db_session()` guard centralised so callers don't repeat it. Don't reach for `AsyncSessionLocal` directly in module code.
 - **Transaction boundary lives in the service**, not the repo. Repos call `await self.session.flush()` and `refresh()`. Services call `await self.session.commit()` at the end of every mutating method. Read-only methods skip commit.
 - Models extend `Base, TimestampMixin` from [databases/base.py](databases/base.py) — that gives you `created_at` / `updated_at` for free. For soft-delete tables, also inherit `SoftDeleteMixin` (same file) — it adds a nullable `deleted_at` column; every read query must then filter `WHERE deleted_at IS NULL`, and the service's delete method sets `deleted_at` instead of issuing a SQL DELETE.
 - Postgres enums: `databases/type.py` does not ship in the starter. When you need to store enum values (not names) in Postgres, create that file and implement a helper (e.g. `enum_col(PyEnum, "name")`) that wraps SQLAlchemy's `Enum` type configured to use values.
@@ -173,7 +173,7 @@ Field validation (`min_length`, `max_length`, `ge`, `le`, …) lives **here**, n
 ## Scheduled jobs
 
 - One scheduler instance per process. **`--workers > 1` fires every job N times** unless the scheduler is split into a dedicated worker (the run script warns loudly).
-- App-level jobs → [schedulers/](schedulers/) (an example [schedulers/heartbeat.py](schedulers/heartbeat.py) ships with the template — its registration call in [schedulers/registry.py](schedulers/registry.py) is commented out by default; uncomment to activate). Module-owned jobs → `modules/<name>/jobs.py`. Both expose `register_jobs(scheduler)` and are wired into [schedulers/registry.py](schedulers/registry.py).
+- App-level jobs → [schedulers/](schedulers/). Module-owned jobs → `modules/<name>/scheduler.py`. Both expose `register_jobs(scheduler)` and are wired into [schedulers/apscheduler_registry.py](schedulers/apscheduler_registry.py). The health module's heartbeat ([modules/health/scheduler.py](modules/health/scheduler.py)) is a ready example — its registration call in `apscheduler_registry.py` is commented out by default; uncomment to activate.
 - Job options to set on every job: `coalesce=True`, `max_instances=1`, `replace_existing=True`. Wrap the job body in `try/except` + `logger.exception(...)` so transient failures don't tear down the scheduler.
 
 ## Seeds
@@ -206,7 +206,7 @@ POST/PUT/PATCH/DELETE endpoints honour the [Idempotency-Key IETF draft](https://
 - **Fingerprint** = `sha256(method + ":" + path + "?" + query + "\n" + body)`. Same key + different fingerprint = `409 IDEMPOTENCY_KEY_CONFLICT` (client bug).
 - **What's cached.** Status, `content-type` header (other headers like `Set-Cookie` are dropped — they're per-session), and raw body bytes. 5xx responses are NOT cached (transient errors should be retried fresh).
 - **Replay header.** A cache hit ships back `X-Idempotent-Replay: true` so a client can tell the difference between a fresh response and a replayed one.
-- **TTL.** 24h default (`IDEMPOTENCY_TTL_HOURS`). Past expiry the row is treated as missing on the read path; the cleanup sweep in `IdempotencyService.cleanup_expired()` removes the dead rows (wire it into `schedulers/registry.py` if you want it run on a schedule).
+- **TTL.** 24h default (`IDEMPOTENCY_TTL_HOURS`). Past expiry the row is treated as missing on the read path; the cleanup sweep in `IdempotencyService.cleanup_expired()` removes the dead rows (wire it into `schedulers/apscheduler_registry.py` if you want it run on a schedule).
 - **Failure mode.** If the DB lookup itself fails, the middleware **fails open** (`IDEMPOTENCY_FAIL_OPEN=true` default) — i.e. forwards to the handler. Set `IDEMPOTENCY_FAIL_OPEN=false` to flip to "503 the request" if your domain requires hard guarantees.
 - **Why a middleware (not a dependency).** It has to short-circuit BEFORE the route handler runs (cache hit) AND capture the response body AFTER the handler runs (cache miss). A FastAPI dependency can do the first but not the second.
 - **Why the conflict envelope is rendered in the middleware itself.** Custom Starlette middlewares wrap FastAPI's exception-handler chain from the OUTSIDE — re-raising a domain error from middleware would propagate past `@app.exception_handler` and surface as an unhandled 500. `modules/idempotency/middleware.py` builds the envelope via `APIResponse.error(...)` directly to avoid that.
@@ -224,7 +224,7 @@ The in-process APScheduler will fire every job N times if N workers / replicas a
 
 `JOB_BACKEND` picks which scheduler runs background work. Two values:
 
-- `apscheduler` (default) — in-process AsyncIOScheduler. Started by the FastAPI [lifespan](commons/lifespan.py) when `RUN_SCHEDULER=true`. Jobs share the API event loop. No extra deploy units. Code lives in [schedulers/](schedulers/) (app-level) and `modules/<name>/jobs.py` (module-level), wired in [schedulers/registry.py](schedulers/registry.py).
+- `apscheduler` (default) — in-process AsyncIOScheduler. Started by the FastAPI [lifespan](commons/lifespan.py) when `RUN_SCHEDULER=true`. Jobs share the API event loop. No extra deploy units. Code lives in [schedulers/](schedulers/) (app-level) and `modules/<name>/scheduler.py` (module-level), wired in [schedulers/apscheduler_registry.py](schedulers/apscheduler_registry.py).
 - `celery` — out-of-process Celery worker + Celery beat. The FastAPI process does NOT run any scheduler when this is set; the lifespan logs "job backend = celery" and skips APScheduler entirely. Run `scripts/celery.sh` as its own deploy unit. Code lives in [schedulers/celery_app.py](schedulers/celery_app.py) (the singleton), `schedulers/<name>_celery.py` / `modules/<name>/celery_jobs.py` (the tasks), wired in [schedulers/celery_registry.py](schedulers/celery_registry.py).
 
 When to switch to Celery: durable queues, automatic retries, fan-out across workers, long-running tasks you don't want blocking the event loop, or anything that needs to outlive the API process. APScheduler is fine for periodic timers; Celery earns its keep when work is queued by request handlers, not the clock.
@@ -233,10 +233,10 @@ How to switch:
 
 1. Uncomment the `celery[redis]>=5.3` and `redis>=5.0` lines in [requirements.txt](requirements.txt) and re-run `pip install -r requirements.txt`.
 2. Set `JOB_BACKEND=celery`, `CELERY_BROKER_URL=...`, `CELERY_RESULT_BACKEND=...` (optional), `CELERY_TIMEZONE=` (empty → falls back to `SCHEDULER_TIMEZONE`) in your `.env.<APP_ENV>` file.
-3. Add tasks: create `schedulers/<name>_celery.py` (or `modules/<name>/celery_jobs.py`) exposing `register_celery_tasks(celery_app)`. The function decorates each task with `@celery_app.task(name=...)` and adds an entry to `celery_app.conf.beat_schedule` if it should fire on a schedule. Wire it in [schedulers/celery_registry.py](schedulers/celery_registry.py) the same way `schedulers/registry.py` is wired (one import + one call per file).
+3. Add tasks: create `schedulers/<name>_celery.py` (or `modules/<name>/celery_jobs.py`) exposing `register_celery_tasks(celery_app)`. The function decorates each task with `@celery_app.task(name=...)` and adds an entry to `celery_app.conf.beat_schedule` if it should fire on a schedule. Wire it in [schedulers/celery_registry.py](schedulers/celery_registry.py) the same way `schedulers/apscheduler_registry.py` is wired (one import + one call per file).
 4. Run the deploy unit: `scripts/celery.sh -m both` (worker + embedded beat, single replica) or `scripts/celery.sh -m worker` and `scripts/celery.sh -m beat` on separate replicas in prod (run beat on EXACTLY ONE replica to avoid duplicate fires — same gotcha as `RUN_SCHEDULER`).
 
-The two backends are intentionally NOT bridged by a shared abstraction. APScheduler-specific options like `coalesce`, `max_instances`, and `misfire_grace_time` don't map cleanly to Celery beat, so jobs are written natively for whichever backend you pick. If you're on APScheduler, write `jobs.py` (module-level) or drop a file in `schedulers/` (app-level); if you're on Celery, write `celery_jobs.py` (module-level) or drop a file in `schedulers/` (app-level). Don't write both for the same job.
+The two backends are intentionally NOT bridged by a shared abstraction. APScheduler-specific options like `coalesce`, `max_instances`, and `misfire_grace_time` don't map cleanly to Celery beat, so jobs are written natively for whichever backend you pick. If you're on APScheduler, write `scheduler.py` (module-level) or drop a file in `schedulers/` (app-level); if you're on Celery, write `celery_jobs.py` (module-level) or drop a file in `schedulers/` (app-level). Don't write both for the same job.
 
 ## Date / time
 
@@ -367,8 +367,11 @@ scripts/celery.sh -m beat               # beat only (run on EXACTLY ONE replica)
 - Enums: [databases/enum.py](databases/enum.py)
 - Model registry (Alembic visibility): [databases/registry.py](databases/registry.py) — add module model imports here
 - Seed orchestrator: [databases/seeds.py](databases/seeds.py) — add module seed calls here
-- Job registry (APScheduler): [schedulers/registry.py](schedulers/registry.py) — add module job registrations here
+- Scheduler dispatcher (APScheduler vs Celery): [schedulers/scheduler.py](schedulers/scheduler.py)
+- Job registry (APScheduler): [schedulers/apscheduler_registry.py](schedulers/apscheduler_registry.py) — add module job registrations here
 - Celery app + task registry (when `JOB_BACKEND=celery`): [schedulers/celery_app.py](schedulers/celery_app.py), [schedulers/celery_registry.py](schedulers/celery_registry.py)
+- File storage (root-level, shared): [storages/](storages/)
+- File storage (module-level): `modules/<name>/storages/`
 - Password hashing helpers: [commons/security.py](commons/security.py)
 - Date / timezone helpers: [commons/date.py](commons/date.py) — the only place datetime / `ZoneInfo` / `astimezone` should appear
 - New-module template: [modules/_template/](modules/_template/)
