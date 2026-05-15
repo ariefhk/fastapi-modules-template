@@ -48,5 +48,6 @@ htmlcov/
 *.log
 logs/
 
-# Storages
-storages/
+# Storages (ignore contents, keep folder via .gitkeep)
+**/storages/*
+!**/storages/.gitkeep
