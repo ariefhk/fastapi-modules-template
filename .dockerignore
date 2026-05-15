@@ -1,0 +1,75 @@
+# Build context whitelist via "exclude everything, then re-add" would be
+
+# tighter, but this denylist keeps it readable. The aim: never let secrets,
+
+# bytecode, dev-only state, or VCS metadata into a layer.
+
+# VCS
+
+.git
+.gitignore
+.gitattributes
+
+# Python build / cache state
+
+**pycache**
+_.py[cod]
+_$py.class
+_.so
+_.egg-info
+build
+dist
+
+# Virtual envs (Docker builds its own; never copy a host venv in)
+
+.venv
+venv
+env
+
+# Tooling caches
+
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# IDE
+
+.vscode
+.idea
+_.swp
+_.swo
+.DS_Store
+
+# Local secrets (NEVER bake these into an image — pass via env at runtime)
+
+.env
+.env.dev
+.env.dev_tunnel
+.env.prod
+.env.local
+.env.\*.local
+
+# Local DB scratch
+
+_.db
+_.sqlite
+\*.sqlite3
+
+# Logs
+
+\*.log
+logs
+
+# Docs / dev artefacts the runtime doesn't need
+
+README.md
+CLAUDE.md
+docker-compose.yml
+Dockerfile
+.dockerignore
+
+# Tests aren't shipped — run them in CI, not in the runtime image
+
+tests

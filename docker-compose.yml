@@ -1,0 +1,48 @@
+# Local development stack — Postgres + the FastAPI app.
+#
+# Usage:
+#   cp .env.dev.example .env.dev   # adjust DB_PASSWORD if you want
+#   docker compose up --build
+#
+# The app waits for Postgres to be reachable (``depends_on.healthcheck``)
+# before starting; the app's own ``HEALTHCHECK`` (defined in the Dockerfile)
+# reports liveness once it's up.
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-app_db}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+    ports:
+      - "5432:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-app_db}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: dev
+      # Override the DB host: inside the compose network, Postgres is at
+      # the service name "db", not 127.0.0.1.
+      DB_HOST: db
+    env_file:
+      - .env.dev
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  db_data:
